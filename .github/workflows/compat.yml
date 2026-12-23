@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['compat/**', '.github/workflows/compat.yml']
+    paths: ['compat/**', 'operations/registered.py', '.github/workflows/compat.yml']
   schedule:
     - cron: '21 4 * * *'
 
@@ -72,6 +72,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'Release checkout failed' }
           $sha = git -C source rev-parse HEAD
           if ($ref -eq 'master' -and $sha -ne $env:HEAD_SHA) { throw 'Moving upstream tip; rerun' }
+          # Isolate host proc macros from the static CRT flags for the newer upstream tree.
+          if ($ref -eq 'master') {
+            'CARGO_BUILD_TARGET=x86_64-pc-windows-msvc' >> $env:GITHUB_ENV
+            'BIN_DIR=source/target/x86_64-pc-windows-msvc/release' >> $env:GITHUB_ENV
+          } else {
+            'BIN_DIR=source/target/release' >> $env:GITHUB_ENV
+          }
           python compat/apply.py source
           if ($LASTEXITCODE) { throw 'Review upstream compatibility' }
           mkdir dist
@@ -99,10 +106,12 @@ jobs:
       - name: Run two-process smoke test
         if: env.ENABLED == 'true'
         run: |
-          Copy-Item source/target/release/hbbs.exe,source/target/release/hbbr.exe dist/
+          Copy-Item "$env:BIN_DIR/hbbs.exe","$env:BIN_DIR/hbbr.exe" dist/
           python -m pip install --only-binary=:all: pynacl==1.6.2
           if ($LASTEXITCODE) { throw 'Missing test dependency' }
           python compat/smoke.py dist
+          if ($LASTEXITCODE) { throw 'Smoke test failed' }
+          if ('${{ matrix.channel }}' -eq 'release') { python operations/registered.py dist }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: env.ENABLED == 'true' && matrix.channel == 'release'
         with:
