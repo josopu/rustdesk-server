@@ -1,0 +1,58 @@
+name: Private network compatibility
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['compat/**', '.github/workflows/compat.yml']
+  schedule:
+    - cron: '21 4 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signed-in-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Fetch official release
+        id: source
+        shell: pwsh
+        run: |
+          $release = (Invoke-RestMethod https://api.github.com/repos/rustdesk/rustdesk-server/releases/latest).tag_name
+          if ($release -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Unexpected release name' }
+          git clone --depth 1 --branch $release --recurse-submodules https://github.com/rustdesk/rustdesk-server.git source
+          if ($LASTEXITCODE) { throw 'Release checkout failed' }
+          $sha = git -C source rev-parse HEAD
+          "release=$release" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          python compat/apply.py source
+          if ($LASTEXITCODE) { throw 'Review upstream compatibility' }
+      - name: Build Windows binaries
+        working-directory: source
+        run: cargo build --release --locked --bin hbbs --bin hbbr
+      - name: Run compatibility tests
+        working-directory: source
+        run: cargo test --release --locked --lib signed_in_tests
+      - name: Package
+        shell: pwsh
+        run: |
+          mkdir dist
+          Copy-Item source/target/release/hbb*.exe dist/
+          @{'upstream'='${{ steps.source.outputs.sha }}';'release'='${{ steps.source.outputs.release }}';'commit'=$env:GITHUB_SHA} | ConvertTo-Json | Set-Content dist/build.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-compat
+          path: dist/
+          retention-days: 14
