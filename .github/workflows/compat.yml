@@ -15,44 +15,123 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      head: ${{ steps.plan.outputs.head }}
+      publish: ${{ steps.plan.outputs.publish }}
+      preview: ${{ steps.plan.outputs.preview }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          upstream=rustdesk/rustdesk-server
+          release=$(gh api repos/$upstream/releases/latest --jq .tag_name)
+          head=$(gh api repos/$upstream/commits/master --jq .sha)
+          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ ]]
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/compat-$release-$GITHUB_SHA" --silent 2>/dev/null; then
+            echo "publish=yes" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]] || ! gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=checked-$head-$GITHUB_SHA" --jq '.artifacts[] | select(.expired==false) | .id' | grep -q .; then
+            echo "preview=yes" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: plan
+    if: needs.plan.outputs.publish == 'yes' || needs.plan.outputs.preview == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [release, preview]
     runs-on: windows-2022
     timeout-minutes: 55
     env:
+      CARGO_PROFILE_RELEASE_PANIC: 'unwind'
       CARGO_PROFILE_RELEASE_LTO: 'false'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+      ENABLED: ${{ matrix.channel == 'release' && needs.plan.outputs.publish == 'yes' || matrix.channel == 'preview' && needs.plan.outputs.preview == 'yes' }}
+      RELEASE: ${{ needs.plan.outputs.release }}
+      HEAD_SHA: ${{ needs.plan.outputs.head }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        if: env.ENABLED == 'true'
         with:
           persist-credentials: false
-      - name: Fetch official release
-        id: source
+      - name: Fetch and integrate upstream
+        if: env.ENABLED == 'true'
         shell: pwsh
         run: |
-          $release = (Invoke-RestMethod https://api.github.com/repos/rustdesk/rustdesk-server/releases/latest).tag_name
-          if ($release -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Unexpected release name' }
-          git clone --depth 1 --branch $release --recurse-submodules https://github.com/rustdesk/rustdesk-server.git source
+          $ref = if ('${{ matrix.channel }}' -eq 'release') { $env:RELEASE } else { 'master' }
+          git clone --depth 1 --branch $ref --recurse-submodules https://github.com/rustdesk/rustdesk-server.git source
           if ($LASTEXITCODE) { throw 'Release checkout failed' }
           $sha = git -C source rev-parse HEAD
-          "release=$release" >> $env:GITHUB_OUTPUT
-          "sha=$sha" >> $env:GITHUB_OUTPUT
+          if ($ref -eq 'master' -and $sha -ne $env:HEAD_SHA) { throw 'Moving upstream tip; rerun' }
           python compat/apply.py source
           if ($LASTEXITCODE) { throw 'Review upstream compatibility' }
+          mkdir dist
+          @{'upstream'=$sha;'release'=$ref;'commit'=$env:GITHUB_SHA} | ConvertTo-Json | Set-Content dist/build.json
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: env.ENABLED == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            source/target
+          key: windows-${{ matrix.channel }}-${{ hashFiles('source/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-${{ matrix.channel }}-${{ hashFiles('source/Cargo.lock') }}-
       - name: Build Windows binaries
+        if: env.ENABLED == 'true'
         working-directory: source
         run: cargo build --release --locked --bin hbbs --bin hbbr
       - name: Run compatibility tests
+        if: env.ENABLED == 'true'
         working-directory: source
-        run: cargo test --release --locked --lib signed_in_tests
-      - name: Package
-        shell: pwsh
         run: |
-          mkdir dist
-          Copy-Item source/target/release/hbb*.exe dist/
-          @{'upstream'='${{ steps.source.outputs.sha }}';'release'='${{ steps.source.outputs.release }}';'commit'=$env:GITHUB_SHA} | ConvertTo-Json | Set-Content dist/build.json
+          $log = cargo test --release --locked --lib signed_in_tests
+          $log
+          if ($LASTEXITCODE -or !($log -match '2 passed; 0 failed')) { throw 'Compatibility tests missing or failed' }
+      - name: Run two-process smoke test
+        if: env.ENABLED == 'true'
+        run: |
+          Copy-Item source/target/release/hbbs.exe,source/target/release/hbbr.exe dist/
+          python -m pip install --only-binary=:all: pynacl==1.6.2
+          if ($LASTEXITCODE) { throw 'Missing test dependency' }
+          python compat/smoke.py dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: env.ENABLED == 'true' && matrix.channel == 'release'
         with:
           name: windows-compat
           path: dist/
           retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: env.ENABLED == 'true' && matrix.channel == 'preview'
+        with:
+          name: checked-${{ env.HEAD_SHA }}-${{ github.sha }}
+          path: dist/build.json
+          retention-days: 60
+
+  publish:
+    needs: [plan, build]
+    if: github.ref == 'refs/heads/master' && needs.plan.outputs.publish == 'yes'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Publish only the tested stable Windows release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+        run: |
+          set -eu
+          gh run download "$GITHUB_RUN_ID" -n windows-compat -D dist
+          cd dist
+          sha256sum hbbs.exe hbbr.exe build.json > SHA256SUMS
+          gh release create "compat-$RELEASE-$GITHUB_SHA" hbbs.exe hbbr.exe build.json SHA256SUMS --target "$GITHUB_SHA" --title "Windows compatibility build $RELEASE" --notes "Tested official release plus signed-in TCP support. See build.json for exact source revisions."

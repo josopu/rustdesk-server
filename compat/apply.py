@@ -7,6 +7,10 @@ root = Path(sys.argv[1])
 path = root / 'src/rendezvous_server.rs'
 source = path.read_text(encoding="utf-8")
 
+if 'KeyExchange' in source or 'set_key_exchange' in source:
+    raise SystemExit("Native exchange support detected; review before applying the overlay")
+
+
 def replace(old, new):
     global source
     if source.count(old) != 1:
