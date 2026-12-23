@@ -1,6 +1,7 @@
 """Black-box checks with synthetic IDs. No desktops or account credentials involved."""
 import argparse
 import base64
+import ipaddress
 import os
 from pathlib import Path
 import socket
@@ -56,14 +57,14 @@ def check(port, public, relay=True):
         with connect(port) as s:
             hello = receive(s)
             signed = hello[-96:]
-            assert field(23, field(1, signed)) == hello
+            assert field(25, field(1, signed)) == hello
             server = PublicKey(verify.verify(signed))
             request = field(1, b'compat-test-' + uuid.uuid4().hex.encode()) + field(3, public)
             if secure:
                 private = PrivateKey.generate()
                 cipher = SecretBox(os.urandom(SecretBox.KEY_SIZE))
                 wrapped = Box(private, server).encrypt(bytes(cipher), bytes(Box.NONCE_SIZE))
-                send(s, field(23, field(1, bytes(private.public_key)) + field(1, wrapped.ciphertext)))
+                send(s, field(25, field(1, bytes(private.public_key)) + field(1, wrapped.ciphertext)))
                 request += field(5, b'synthetic-account-session')
                 nonce = (1).to_bytes(SecretBox.NONCE_SIZE, 'little')
                 send(s, cipher.encrypt(field(8, request), nonce).ciphertext)
@@ -76,14 +77,18 @@ def check(port, public, relay=True):
             print('Signed-in lookup OK' if secure else 'Signed-out lookup OK')
     with connect(port) as s:
         receive(s)
-        send(s, field(23, b''))
+        send(s, field(25, b''))
         try:
             assert s.recv(1) == b''
         except ConnectionResetError:
             pass
     print('Malformed exchange rejected')
     if relay:
-        with connect(port + 1) as left, connect(port + 1) as right:
+        # hbbr reserves loopback for its management console. Connect to our own NIC.
+        host = next(ip for ip in socket.gethostbyname_ex(socket.gethostname())[2]
+                    if ipaddress.ip_address(ip).is_private and not ipaddress.ip_address(ip).is_loopback)
+        addr = (os.environ.get("RELAY_TEST_LOCAL_IP", host), port + 1)
+        with socket.create_connection(addr, 5) as left, socket.create_connection(addr, 5) as right:
             pair = field(18, field(2, uuid.uuid4().hex.encode()) + field(6, public))
             send(left, pair)
             send(right, pair)
