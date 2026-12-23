@@ -19,7 +19,8 @@ network. Use HTTPS or an end-to-end private tunnel.
   the transport changes or upstream adds a key exchange.
 - The Windows runner runs Cargo compatibility tests and black-box checks for
   signed-in and signed-out lookups, malformed exchanges and two-way relay.
-  Preview binaries are never published. Check Actions for failed builds.
+  The preview checks the portable Rust library on Ubuntu, independently of
+  the release. Preview binaries are never published. Check Actions for failed builds.
 - For a local build, check out an official release with its submodules into a
   separate clean directory, run `python compat/apply.py <directory>` from this
   fork, then run `cargo build --release --locked --bin hbbs --bin hbbr` and
@@ -51,7 +52,7 @@ documentation-only commit. It never allows an unverified download. The host
 must have a registered `RustDeskPrivateUpdater` Application event source.
 
 The updater checks the upstream release, approved workflow commit, GitHub
-Actions release author, successful run and SHA-256 asset digests. A different
+Actions release author, successful Windows build and publication jobs and SHA-256 asset digests. A different
 workflow revision requires explicit local review and pinning. An established RustDesk TCP session defers updates. A direct UDP session
 between two other hosts cannot be observed by the server. It backs up executables and the stopped
 registry, leaving the server signing key in place. Direct desktop access and

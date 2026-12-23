@@ -41,13 +41,38 @@ jobs:
             echo "preview=yes" >> "$GITHUB_OUTPUT"
           fi
 
+  preview:
+    needs: plan
+    if: needs.plan.outputs.preview == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      HEAD_SHA: ${{ needs.plan.outputs.head }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Test the integration against upstream development code
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y libsodium-dev libsqlite3-dev libssl-dev protobuf-compiler
+          git clone --depth 1 --branch master --recurse-submodules https://github.com/rustdesk/rustdesk-server.git source
+          test "$(git -C source rev-parse HEAD)" = "$HEAD_SHA"
+          python3 compat/apply.py source
+          cd source
+          cargo test --locked --lib signed_in_tests | tee ../preview.log
+          grep -q '3 passed; 0 failed' ../preview.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checked-${{ env.HEAD_SHA }}-${{ github.sha }}
+          path: preview.log
+          retention-days: 60
+
   build:
     needs: plan
-    if: needs.plan.outputs.publish == 'yes' || needs.plan.outputs.preview == 'yes'
-    strategy:
-      fail-fast: false
-      matrix:
-        channel: [release, preview]
+    if: needs.plan.outputs.publish == 'yes'
     runs-on: windows-2022
     timeout-minutes: 55
     env:
@@ -55,75 +80,52 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: 'false'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
-      ENABLED: ${{ matrix.channel == 'release' && needs.plan.outputs.publish == 'yes' || matrix.channel == 'preview' && needs.plan.outputs.preview == 'yes' }}
       RELEASE: ${{ needs.plan.outputs.release }}
-      HEAD_SHA: ${{ needs.plan.outputs.head }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        if: env.ENABLED == 'true'
         with:
           persist-credentials: false
       - name: Fetch and integrate upstream
-        if: env.ENABLED == 'true'
         shell: pwsh
         run: |
-          $ref = if ('${{ matrix.channel }}' -eq 'release') { $env:RELEASE } else { 'master' }
+          $ref = $env:RELEASE
           git clone --depth 1 --branch $ref --recurse-submodules https://github.com/rustdesk/rustdesk-server.git source
           if ($LASTEXITCODE) { throw 'Release checkout failed' }
           $sha = git -C source rev-parse HEAD
-          if ($ref -eq 'master' -and $sha -ne $env:HEAD_SHA) { throw 'Moving upstream tip; rerun' }
-          # Isolate host proc macros from the static CRT flags for the newer upstream tree.
-          if ($ref -eq 'master') {
-            'CARGO_BUILD_TARGET=x86_64-pc-windows-msvc' >> $env:GITHUB_ENV
-            'BIN_DIR=source/target/x86_64-pc-windows-msvc/release' >> $env:GITHUB_ENV
-          } else {
-            'BIN_DIR=source/target/release' >> $env:GITHUB_ENV
-          }
           python compat/apply.py source
           if ($LASTEXITCODE) { throw 'Review upstream compatibility' }
           mkdir dist
           @{'upstream'=$sha;'release'=$ref;'commit'=$env:GITHUB_SHA} | ConvertTo-Json | Set-Content dist/build.json
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        if: env.ENABLED == 'true'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             source/target
-          key: windows-${{ matrix.channel }}-${{ hashFiles('source/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: windows-${{ matrix.channel }}-${{ hashFiles('source/Cargo.lock') }}-
+          key: windows-release-${{ hashFiles('source/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-release-${{ hashFiles('source/Cargo.lock') }}-
       - name: Build Windows binaries
-        if: env.ENABLED == 'true'
         working-directory: source
         run: cargo build --release --locked --bin hbbs --bin hbbr
       - name: Run compatibility tests
-        if: env.ENABLED == 'true'
         working-directory: source
         run: |
           $log = cargo test --release --locked --lib signed_in_tests
           $log
           if ($LASTEXITCODE -or !($log -match '3 passed; 0 failed')) { throw 'Compatibility tests missing or failed' }
       - name: Run two-process smoke test
-        if: env.ENABLED == 'true'
         run: |
-          Copy-Item "$env:BIN_DIR/hbbs.exe","$env:BIN_DIR/hbbr.exe" dist/
+          Copy-Item source/target/release/hbbs.exe,source/target/release/hbbr.exe dist/
           python -m pip install --only-binary=:all: pynacl==1.6.2
           if ($LASTEXITCODE) { throw 'Missing test dependency' }
           python compat/smoke.py dist
           if ($LASTEXITCODE) { throw 'Smoke test failed' }
-          if ('${{ matrix.channel }}' -eq 'release') { python operations/registered.py dist }
+          python operations/registered.py dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: env.ENABLED == 'true' && matrix.channel == 'release'
         with:
           name: windows-compat
           path: dist/
           retention-days: 14
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: env.ENABLED == 'true' && matrix.channel == 'preview'
-        with:
-          name: checked-${{ env.HEAD_SHA }}-${{ github.sha }}
-          path: dist/build.json
-          retention-days: 60
 
   publish:
     needs: [plan, build]

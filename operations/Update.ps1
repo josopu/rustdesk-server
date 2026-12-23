@@ -82,8 +82,15 @@ function Get-Release {
  }
  $latest=Get-Api "$project/releases/tags/$tag"
  if($latest.author.login -ne 'github-actions[bot]' -or $latest.draft -or $latest.prerelease -or $latest.tag_name -cne $tag -or $latest.target_commitish -ne $approved){throw 'Untrusted release'}
- $runs=Get-Api "$project/actions/workflows/compat.yml/runs?head_sha=$approved&status=success&branch=master&per_page=20"
- if(!($runs.workflow_runs | Where-Object {$_.head_sha -eq $approved -and $_.event -in 'push','schedule','workflow_dispatch' -and [datetime]$_.created_at -le [datetime]$latest.published_at -and [datetime]$_.updated_at -ge [datetime]$latest.created_at})){throw 'No matching successful build'}
+ $runs=Get-Api "$project/actions/workflows/compat.yml/runs?head_sha=$approved&branch=master&per_page=20"
+ $verified=$false
+ foreach($run in $runs.workflow_runs){
+  if($run.head_sha -ne $approved -or $run.event -notin 'push','schedule','workflow_dispatch' -or [datetime]$run.created_at -gt [datetime]$latest.published_at -or [datetime]$run.updated_at -lt [datetime]$latest.created_at){continue}
+  $jobs=(Get-Api "$project/actions/runs/$($run.id)/jobs").jobs
+  $passed=@($jobs | Where-Object conclusion -eq 'success' | ForEach-Object {$_.name})
+  if('build' -in $passed -and 'publish' -in $passed){$verified=$true;break}
+ }
+ if(!$verified){throw 'No matching successful Windows build and release'}
  $upstream=(Get-Api "rustdesk/rustdesk-server/commits/$stable").sha
  foreach($file in @('build.json')+$files){
   $asset=@($latest.assets|Where-Object name -eq $file)
