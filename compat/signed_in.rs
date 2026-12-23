@@ -44,10 +44,41 @@ fn first_frame(bytes: &[u8], secret: &box_::SecretKey) -> ResultType<FirstFrame>
     }
 }
 
+// Match upstream's credential boundary even on releases whose protobuf
+// schema predates control_permissions. Do not copy unknown fields either.
+fn clean_relay(input: RequestRelay) -> RequestRelay {
+    RequestRelay {
+        id: input.id,
+        uuid: input.uuid,
+        relay_server: input.relay_server,
+        secure: input.secure,
+        licence_key: input.licence_key,
+        conn_type: input.conn_type,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod signed_in_tests {
     use super::*;
     use sodiumoxide::crypto::secretbox;
+
+    #[test]
+    fn relay_does_not_forward_account_data_or_unknown_fields() {
+        let input = RequestRelay {
+            id: "test-target".into(),
+            uuid: "test-session".into(),
+            token: "synthetic-only".into(),
+            secure: true,
+            ..Default::default()
+        };
+        let mut bytes = input.write_to_bytes().unwrap();
+        bytes.extend([0xf8, 0x07, 0x01]); // unknown field 127
+        let actual = clean_relay(RequestRelay::parse_from_bytes(&bytes).unwrap());
+        assert_eq!(actual, RequestRelay {
+            id: input.id, uuid: input.uuid, secure: true, ..Default::default()
+        });
+    }
 
     #[test]
     fn client_exchange_and_bidirectional_frames() {

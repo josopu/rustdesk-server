@@ -95,7 +95,7 @@ jobs:
         run: |
           $log = cargo test --release --locked --lib signed_in_tests
           $log
-          if ($LASTEXITCODE -or !($log -match '2 passed; 0 failed')) { throw 'Compatibility tests missing or failed' }
+          if ($LASTEXITCODE -or !($log -match '3 passed; 0 failed')) { throw 'Compatibility tests missing or failed' }
       - name: Run two-process smoke test
         if: env.ENABLED == 'true'
         run: |

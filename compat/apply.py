@@ -50,5 +50,14 @@ replace('''sink = Some(Sink::TcpStream(a));
                         break;
                     }
                 }''')
+# Only forward the connection fields known to the stable server. Older
+# protobuf versions may retain unrecognised client fields in special_fields.
+for binding in ('mut rf', 'rf'):
+    arm = f'Some(rendezvous_message::Union::RequestRelay({binding})) => {{'
+    if arm in source:
+        replace(arm, arm.replace('mut rf', 'rf') + '\n                    let mut rf = clean_relay(rf);')
+        break
+else:
+    raise SystemExit('Relay dispatch changed; review token handling')
 shutil.copyfile(Path(__file__).with_name('signed_in.rs'), path.with_name('signed_in.rs'))
 path.write_text(source, encoding='utf-8')
